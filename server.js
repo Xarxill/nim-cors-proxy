@@ -1,5 +1,5 @@
 const express = require('express');
-const { createProxyMiddleware } = require('http-proxy-middleware');
+const { createProxyMiddleware, fixRequestBody } = require('http-proxy-middleware');
 
 const app = express();
 
@@ -18,6 +18,8 @@ const nimTarget = 'https://integrate.api.nvidia.com';
 const proxy = createProxyMiddleware({
   target: nimTarget,
   changeOrigin: true,
+  proxyTimeout: 90000,
+  timeout: 90000,
   on: {
     proxyReq: (proxyReq, req, res) => {
       console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}`);
@@ -32,26 +34,32 @@ const proxy = createProxyMiddleware({
 
       // ---- Disconnect handling ----
       const onClientClose = () => {
-        console.log('⚠️ Client disconnected, aborting upstream request');
-        proxyReq.destroy();
+        if (!res.writableEnded) {
+          console.log('⚠️ Client disconnected, aborting upstream request');
+          proxyReq.destroy();
+        }
       };
       res.on('close', onClientClose);
-      proxyReq.on('finish', () => res.off('close', onClientClose));
+      res.on('finish', () => res.off('close', onClientClose));
 
-      // ---- Force lowest possible thinking for Moonshot ----
+      // ---- Force NO thinking (clean NIM-compatible way) ----
       if (req.body) {
-        // 1. Set reasoning_effort to 'low' (NIM's minimum accepted value)
-        req.body.reasoning_effort = 'low';
+        // Remove reasoning_effort to avoid conflict with thinking:false
+        delete req.body.reasoning_effort;
 
-        // 2. Explicitly disable thinking via chat_template_kwargs (NIM specific)
+        // Disable thinking via NIM's chat template switch
         req.body.chat_template_kwargs = req.body.chat_template_kwargs || {};
         req.body.chat_template_kwargs.thinking = false;
 
-        const bodyData = JSON.stringify(req.body);
-        console.log(`Request body size: ${bodyData.length} bytes (forced lowest thinking)`);
-        proxyReq.setHeader('Content-Length', Buffer.byteLength(bodyData));
-        proxyReq.write(bodyData);
-        proxyReq.end();
+        // Remove any leftover conflicting fields Janitor may send
+        delete req.body.thinking;
+        delete req.body.enable_thinking;
+
+        // Correctly serialize modified body (also handles Content-Length)
+        proxyReq.removeHeader('transfer-encoding');
+        fixRequestBody(proxyReq, req);
+
+        console.log('🧠 Thinking disabled (no reasoning mode)');
       }
     },
     proxyRes: (proxyRes, req, res) => {
@@ -67,16 +75,17 @@ const proxy = createProxyMiddleware({
       }
     },
     error: (err, req, res) => {
-      console.error('Proxy error:', err.message);
+      console.error('Proxy error:', err.code || err.message);
       if (!res.headersSent) {
-        res.writeHead(504, { 'Content-Type': 'text/plain' });
-        res.end('Proxy error: ' + err.message);
+        const status = err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT' ? 504 : 502;
+        res.writeHead(status, { 'Content-Type': 'text/plain' });
+        res.end('Proxy error: ' + (err.code || err.message));
       }
     },
   },
 });
 
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '50mb' }));
 app.get('/', (req, res) => res.send('Proxy OK'));
 app.use('/', proxy);
 
