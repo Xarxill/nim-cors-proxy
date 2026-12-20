@@ -13,11 +13,20 @@ app.use((req, res, next) => {
   next();
 });
 
-const nimTarget = 'https://integrate.api.nvidia.com';
+// OpenRouter base (path is preserved from the incoming request)
+const openrouterTarget = 'https://openrouter.ai';
 
 const proxy = createProxyMiddleware({
-  target: nimTarget,
+  target: openrouterTarget,
   changeOrigin: true,
+
+  // Accept both /v1/chat/completions and /api/v1/chat/completions
+  pathRewrite: (path) => {
+    if (path.startsWith('/api/v1/')) return path;
+    if (path.startsWith('/v1/')) return '/api' + path;
+    return path;
+  },
+
   on: {
     proxyReq: (proxyReq, req, res) => {
       console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}`);
@@ -40,26 +49,27 @@ const proxy = createProxyMiddleware({
       res.on('close', onClientClose);
       res.on('finish', () => res.off('close', onClientClose));
 
-      // ---- Force NO thinking for Moonshot ----
+      // ---- Force LOW reasoning effort (OpenRouter unified format) ----
       if (req.body) {
-        // Remove reasoning_effort so it doesn't conflict with thinking:false
+        // OpenRouter's unified reasoning control
+        req.body.reasoning = {
+          effort: 'low'
+        };
+
+        // Remove any conflicting fields JanitorAI may send
         delete req.body.reasoning_effort;
-
-        // Disable thinking through NIM's chat template switch
-        req.body.chat_template_kwargs = req.body.chat_template_kwargs || {};
-        req.body.chat_template_kwargs.thinking = false;
-
-        // Remove any other conflicting thinking fields Janitor might send
+        delete req.body.chat_template_kwargs;
         delete req.body.thinking;
         delete req.body.enable_thinking;
 
         const bodyData = JSON.stringify(req.body);
-        console.log(`Request body size: ${bodyData.length} bytes (thinking disabled)`);
+        console.log(`Request body size: ${bodyData.length} bytes (reasoning effort = low)`);
         proxyReq.setHeader('Content-Length', Buffer.byteLength(bodyData));
         proxyReq.write(bodyData);
         proxyReq.end();
       }
     },
+
     proxyRes: (proxyRes, req, res) => {
       console.log(`← Response status: ${proxyRes.statusCode}`);
 
@@ -69,9 +79,10 @@ const proxy = createProxyMiddleware({
       if (proxyRes.statusCode >= 400) {
         let body = '';
         proxyRes.on('data', (chunk) => { body += chunk.toString(); });
-        proxyRes.on('end', () => console.error('NVIDIA error body:', body));
+        proxyRes.on('end', () => console.error('OpenRouter error body:', body));
       }
     },
+
     error: (err, req, res) => {
       console.error('Proxy error:', err.code || err.message);
       if (!res.headersSent) {
