@@ -1,5 +1,5 @@
 const express = require('express');
-const { createProxyMiddleware, fixRequestBody } = require('http-proxy-middleware');
+const { createProxyMiddleware } = require('http-proxy-middleware');
 
 const app = express();
 
@@ -18,8 +18,6 @@ const nimTarget = 'https://integrate.api.nvidia.com';
 const proxy = createProxyMiddleware({
   target: nimTarget,
   changeOrigin: true,
-  proxyTimeout: 90000,
-  timeout: 90000,
   on: {
     proxyReq: (proxyReq, req, res) => {
       console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}`);
@@ -42,24 +40,24 @@ const proxy = createProxyMiddleware({
       res.on('close', onClientClose);
       res.on('finish', () => res.off('close', onClientClose));
 
-      // ---- Force NO thinking (clean NIM-compatible way) ----
+      // ---- Force NO thinking for Moonshot ----
       if (req.body) {
-        // Remove reasoning_effort to avoid conflict with thinking:false
+        // Remove reasoning_effort so it doesn't conflict with thinking:false
         delete req.body.reasoning_effort;
 
-        // Disable thinking via NIM's chat template switch
+        // Disable thinking through NIM's chat template switch
         req.body.chat_template_kwargs = req.body.chat_template_kwargs || {};
         req.body.chat_template_kwargs.thinking = false;
 
-        // Remove any leftover conflicting fields Janitor may send
+        // Remove any other conflicting thinking fields Janitor might send
         delete req.body.thinking;
         delete req.body.enable_thinking;
 
-        // Correctly serialize modified body (also handles Content-Length)
-        proxyReq.removeHeader('transfer-encoding');
-        fixRequestBody(proxyReq, req);
-
-        console.log('🧠 Thinking disabled (no reasoning mode)');
+        const bodyData = JSON.stringify(req.body);
+        console.log(`Request body size: ${bodyData.length} bytes (thinking disabled)`);
+        proxyReq.setHeader('Content-Length', Buffer.byteLength(bodyData));
+        proxyReq.write(bodyData);
+        proxyReq.end();
       }
     },
     proxyRes: (proxyRes, req, res) => {
