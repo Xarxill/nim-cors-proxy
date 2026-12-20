@@ -13,7 +13,7 @@ app.use((req, res, next) => {
   next();
 });
 
-// OpenRouter base (path is preserved from the incoming request)
+// OpenRouter target
 const openrouterTarget = 'https://openrouter.ai';
 
 const proxy = createProxyMiddleware({
@@ -49,15 +49,17 @@ const proxy = createProxyMiddleware({
       res.on('close', onClientClose);
       res.on('finish', () => res.off('close', onClientClose));
 
-      // ---- Force LOW reasoning effort (OpenRouter unified format) ----
+      // ---- Force LOW reasoning effort (both formats) ----
       if (req.body) {
-        // OpenRouter's unified reasoning control
+        // 1. OpenRouter unified reasoning object
         req.body.reasoning = {
           effort: 'low'
         };
 
-        // Remove any conflicting fields JanitorAI may send
-        delete req.body.reasoning_effort;
+        // 2. Also send top-level reasoning_effort for APIs that read that field
+        req.body.reasoning_effort = 'low';
+
+        // 3. Remove any conflicting fields JanitorAI may send
         delete req.body.chat_template_kwargs;
         delete req.body.thinking;
         delete req.body.enable_thinking;
