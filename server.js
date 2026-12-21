@@ -49,14 +49,14 @@ const proxy = createProxyMiddleware({
       res.on('close', onClientClose);
       res.on('finish', () => res.off('close', onClientClose));
 
-      // ---- Force LOW reasoning effort (both formats) ----
+      // ---- Force LOW reasoning effort + Provider Rotation ----
       if (req.body) {
         // 1. OpenRouter unified reasoning object
         req.body.reasoning = {
           effort: 'low'
         };
 
-        // 2. Also send top-level reasoning_effort for APIs that read that field
+        // 2. Top-level reasoning_effort for APIs that read that field
         req.body.reasoning_effort = 'low';
 
         // 3. Remove any conflicting fields JanitorAI may send
@@ -64,8 +64,19 @@ const proxy = createProxyMiddleware({
         delete req.body.thinking;
         delete req.body.enable_thinking;
 
+        // 4. Provider rotation / failover settings
+        req.body.provider = {
+          // Allow backup providers if the primary is unavailable or rate-limited
+          allow_fallbacks: true,
+          // Sort by throughput (fastest tokens/sec) to prioritize providers with capacity
+          sort: 'throughput',
+          // Optional: add specific provider slugs here to skip them permanently
+          // Example: ignore: ['Decart']
+          ignore: []
+        };
+
         const bodyData = JSON.stringify(req.body);
-        console.log(`Request body size: ${bodyData.length} bytes (reasoning effort = low)`);
+        console.log(`Request body size: ${bodyData.length} bytes (reasoning=low, provider rotation active)`);
         proxyReq.setHeader('Content-Length', Buffer.byteLength(bodyData));
         proxyReq.write(bodyData);
         proxyReq.end();
