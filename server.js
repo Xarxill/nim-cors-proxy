@@ -13,17 +13,65 @@ app.use((req, res, next) => {
   next();
 });
 
-// OpenRouter target
-const openrouterTarget = 'https://openrouter.ai';
+const NVIDIA_TARGET = 'https://integrate.api.nvidia.com';
+const OPENROUTER_TARGET = 'https://openrouter.ai';
 
+// ---- Detect which provider to use ----
+function detectProvider(req) {
+  const auth = (req.headers.authorization || '').toLowerCase();
+
+  // NVIDIA NIM keys start with "nvapi-"
+  if (auth.startsWith('bearer nvapi-') || auth.startsWith('nvapi-')) {
+    return 'nvidia';
+  }
+
+  // OpenRouter keys start with "sk-or-"
+  if (auth.startsWith('bearer sk-or-') || auth.startsWith('sk-or-')) {
+    return 'openrouter';
+  }
+
+  // Fallback: check model name prefix
+  const model = (req.body && req.body.model) || '';
+  if (model.startsWith('moonshotai/')) return 'nvidia';
+
+  // Default to OpenRouter
+  return 'openrouter';
+}
+
+// ---- Parse body first, then detect provider before proxy sees the request ----
+app.use(express.json({ limit: '50mb' }));
+
+app.use((req, res, next) => {
+  req._provider = detectProvider(req);
+  next();
+});
+
+// ---- Proxy with dynamic target + path rewrite ----
 const proxy = createProxyMiddleware({
-  target: openrouterTarget,
   changeOrigin: true,
 
-  // Accept both /v1/chat/completions and /api/v1/chat/completions
-  pathRewrite: (path) => {
-    if (path.startsWith('/api/v1/')) return path;
-    if (path.startsWith('/v1/')) return '/api' + path;
+  // Dynamically pick target based on provider
+  router: (req) => {
+    const provider = req._provider || detectProvider(req);
+    const target = provider === 'nvidia' ? NVIDIA_TARGET : OPENROUTER_TARGET;
+    console.log(`🎯 Routing to ${provider} → ${target}`);
+    return target;
+  },
+
+  // Rewrite path based on provider:
+  // OpenRouter: /v1/... → /api/v1/...
+  // NVIDIA:     /api/v1/... → /v1/...
+  pathRewrite: (path, req) => {
+    const provider = req._provider || detectProvider(req);
+
+    if (provider === 'openrouter') {
+      if (path.startsWith('/api/v1/')) return path;
+      if (path.startsWith('/v1/')) return '/api' + path;
+      return path;
+    }
+
+    // NVIDIA: normalize /api/v1/ to /v1/
+    if (path.startsWith('/api/v1/')) return path.replace('/api/v1/', '/v1/');
     return path;
   },
 
@@ -49,34 +97,53 @@ const proxy = createProxyMiddleware({
       res.on('close', onClientClose);
       res.on('finish', () => res.off('close', onClientClose));
 
-      // ---- Force LOW reasoning effort + Provider Rotation ----
+      // ---- Provider-specific body modifications ----
       if (req.body) {
-        // 1. OpenRouter unified reasoning object
-        req.body.reasoning = {
-          effort: 'low'
-        };
+        const provider = req._provider || detectProvider(req);
+        console.log(`🧠 Provider: ${provider}`);
 
-        // 2. Top-level reasoning_effort for APIs that read that field
-        req.body.reasoning_effort = 'low';
+        if (provider === 'nvidia') {
+          // ---- NVIDIA NIM (Kimi) – thinking disabled ----
+          req.body.reasoning_effort = 'low';
+          req.body.chat_template_kwargs = req.body.chat_template_kwargs || {};
+          req.body.chat_template_kwargs.thinking = false;
 
-        // 3. Remove any conflicting fields JanitorAI may send
-        delete req.body.chat_template_kwargs;
-        delete req.body.thinking;
-        delete req.body.enable_thinking;
+          // Remove OpenRouter-specific fields
+          delete req.body.reasoning;
+          delete req.body.provider;
+          delete req.body.models;
+          delete req.body.thinking;
+          delete req.body.enable_thinking;
 
-        // 4. Provider rotation / failover settings
-        req.body.provider = {
-          // Allow backup providers if the primary is unavailable or rate-limited
-          allow_fallbacks: true,
-          // Sort by throughput (fastest tokens/sec) to prioritize providers with capacity
-          sort: 'throughput',
-          // Optional: add specific provider slugs here to skip them permanently
-          // Example: ignore: ['Decart']
-          ignore: []
-        };
+          console.log('🧠 NVIDIA mode: thinking disabled, reasoning_effort=low');
+        } else {
+          // ---- OpenRouter (GLM 5.3) – lowest reasoning + model fallback ----
+          req.body.reasoning = { effort: 'low' };
+          req.body.reasoning_effort = 'low';
+
+          req.body.provider = {
+            allow_fallbacks: true,
+            sort: 'throughput'
+          };
+
+          // Model fallback chain to survive single-provider 429s
+          if (req.body.model && req.body.model.includes('glm')) {
+            req.body.models = [
+              req.body.model,
+              'z-ai/glm-5.3-flash:free'
+            ];
+          }
+
+          // Remove NVIDIA-specific fields
+          delete req.body.chat_template_kwargs;
+          delete req.body.thinking;
+          delete req.body.enable_thinking;
+
+          console.log('🧠 OpenRouter mode: reasoning=low, fallback active');
+        }
 
         const bodyData = JSON.stringify(req.body);
-        console.log(`Request body size: ${bodyData.length} bytes (reasoning=low, provider rotation active)`);
+        console.log(`Request body size: ${bodyData.length} bytes`);
         proxyReq.setHeader('Content-Length', Buffer.byteLength(bodyData));
         proxyReq.write(bodyData);
         proxyReq.end();
@@ -92,7 +159,7 @@ const proxy = createProxyMiddleware({
       if (proxyRes.statusCode >= 400) {
         let body = '';
         proxyRes.on('data', (chunk) => { body += chunk.toString(); });
-        proxyRes.on('end', () => console.error('OpenRouter error body:', body));
+        proxyRes.on('end', () => console.error('Upstream error body:', body));
       }
     },
 
@@ -107,8 +174,9 @@ const proxy = createProxyMiddleware({
   },
 });
 
-app.use(express.json({ limit: '50mb' }));
-app.get('/', (req, res) => res.send('Proxy OK'));
+app.get('/', (req, res) =>
+  res.send('Proxy OK – multi-provider (NVIDIA NIM + OpenRouter)')
+);
 app.use('/', proxy);
 
 const PORT = process.env.PORT || 10000;
