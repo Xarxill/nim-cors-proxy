@@ -1,5 +1,6 @@
 const express = require('express');
 const { createProxyMiddleware } = require('http-proxy-middleware');
+const https = require('https');
 
 const app = express();
 
@@ -16,41 +17,110 @@ app.use((req, res, next) => {
 const NVIDIA_TARGET = 'https://integrate.api.nvidia.com';
 const OPENROUTER_TARGET = 'https://openrouter.ai';
 
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const MAX_RETRIES = 4;
+
 // ---- Detect which provider to use ----
 function detectProvider(req) {
   const auth = (req.headers.authorization || '').toLowerCase();
 
-  // NVIDIA NIM keys start with "nvapi-"
   if (auth.startsWith('bearer nvapi-') || auth.startsWith('nvapi-')) {
     return 'nvidia';
   }
-
-  // OpenRouter keys start with "sk-or-"
   if (auth.startsWith('bearer sk-or-') || auth.startsWith('sk-or-')) {
     return 'openrouter';
   }
 
-  // Fallback: check model name prefix
   const model = (req.body && req.body.model) || '';
   if (model.startsWith('moonshotai/')) return 'nvidia';
 
-  // Default to OpenRouter
   return 'openrouter';
 }
 
-// ---- Parse body first, then detect provider before proxy sees the request ----
+// ---- Retry helper for transient 429/5xx upstream errors ----
+function forwardWithRetry(req, res, attempt = 1) {
+  if (req._aborted || res.writableEnded) {
+    console.log('⏹️ Retry aborted (client gone)');
+    return;
+  }
+
+  const urlObj = new URL(req._fullUrl);
+  const bodyData = req._bodyData;
+
+  const options = {
+    hostname: urlObj.hostname,
+    port: 443,
+    path: urlObj.pathname + urlObj.search,
+    method: 'POST',
+    headers: {
+      'Authorization': req.headers.authorization || '',
+      'Content-Type': req.headers['content-type'] || 'application/json',
+      'Content-Length': Buffer.byteLength(bodyData),
+      'Accept-Encoding': 'identity'
+    }
+  };
+
+  console.log(`🔁 Retry ${attempt}/${MAX_RETRIES} → ${req._fullUrl}`);
+
+  const upstreamReq = https.request(options, (upstreamRes) => {
+    console.log(`← Retry response status: ${upstreamRes.statusCode}`);
+
+    if (RETRYABLE_STATUS.has(upstreamRes.statusCode) && attempt < MAX_RETRIES) {
+      upstreamRes.resume(); // drain body
+      const delay = Math.min(1500 * attempt, 6000);
+      console.log(`⏳ Waiting ${delay}ms before retry ${attempt + 1}`);
+      setTimeout(() => forwardWithRetry(req, res, attempt + 1), delay);
+      return;
+    }
+
+    const headers = { ...upstreamRes.headers };
+    headers['access-control-allow-origin'] = '*';
+    headers['access-control-allow-headers'] = 'Authorization, Content-Type';
+    res.writeHead(upstreamRes.statusCode, headers);
+
+    if (upstreamRes.statusCode >= 400) {
+      let errBody = '';
+      upstreamRes.on('data', chunk => {
+        if (errBody.length < 2000) errBody += chunk.toString();
+      });
+      upstreamRes.on('end', () => console.error('Final upstream error body:', errBody));
+    }
+
+    upstreamRes.pipe(res);
+    upstreamRes.on('error', (err) => {
+      console.error('Retry upstream stream error:', err.message);
+      if (!res.writableEnded) res.end();
+    });
+  });
+
+  upstreamReq.on('error', (err) => {
+    console.error('Retry request error:', err.message);
+    if (attempt < MAX_RETRIES) {
+      const delay = Math.min(1500 * attempt, 6000);
+      setTimeout(() => forwardWithRetry(req, res, attempt + 1), delay);
+    } else if (!res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'text/plain' });
+      res.end('Proxy retry error: ' + err.message);
+    }
+  });
+
+  upstreamReq.write(bodyData);
+  upstreamReq.end();
+}
+
 app.use(express.json({ limit: '50mb' }));
 
 app.use((req, res, next) => {
   req._provider = detectProvider(req);
+  req._aborted = false;
   next();
 });
 
-// ---- Proxy with dynamic target + path rewrite ----
 const proxy = createProxyMiddleware({
+  target: NVIDIA_TARGET,
   changeOrigin: true,
+  selfHandleResponse: true, // handle response ourselves for retry + streaming
 
-  // Dynamically pick target based on provider
   router: (req) => {
     const provider = req._provider || detectProvider(req);
     const target = provider === 'nvidia' ? NVIDIA_TARGET : OPENROUTER_TARGET;
@@ -58,9 +128,6 @@ const proxy = createProxyMiddleware({
     return target;
   },
 
-  // Rewrite path based on provider:
-  // OpenRouter: /v1/... → /api/v1/...
-  // NVIDIA:     /api/v1/... → /v1/...
   pathRewrite: (path, req) => {
     const provider = req._provider || detectProvider(req);
 
@@ -70,7 +137,6 @@ const proxy = createProxyMiddleware({
       return path;
     }
 
-    // NVIDIA: normalize /api/v1/ to /v1/
     if (path.startsWith('/api/v1/')) return path.replace('/api/v1/', '/v1/');
     return path;
   },
@@ -79,7 +145,6 @@ const proxy = createProxyMiddleware({
     proxyReq: (proxyReq, req, res) => {
       console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}`);
 
-      // Forward headers
       if (req.headers.authorization) {
         proxyReq.setHeader('Authorization', req.headers.authorization);
       }
@@ -90,12 +155,14 @@ const proxy = createProxyMiddleware({
       // ---- Disconnect handling ----
       const onClientClose = () => {
         if (!res.writableEnded) {
+          req._aborted = true;
           console.log('⚠️ Client disconnected, aborting upstream request');
           proxyReq.destroy();
         }
       };
       res.on('close', onClientClose);
       res.on('finish', () => res.off('close', onClientClose));
+      req.on('close', () => { req._aborted = true; });
 
       // ---- Provider-specific body modifications ----
       if (req.body) {
@@ -103,12 +170,11 @@ const proxy = createProxyMiddleware({
         console.log(`🧠 Provider: ${provider}`);
 
         if (provider === 'nvidia') {
-          // ---- NVIDIA NIM (Kimi) – thinking disabled ----
+          // NVIDIA NIM (Kimi) – thinking disabled
           req.body.reasoning_effort = 'low';
           req.body.chat_template_kwargs = req.body.chat_template_kwargs || {};
           req.body.chat_template_kwargs.thinking = false;
 
-          // Remove OpenRouter-specific fields
           delete req.body.reasoning;
           delete req.body.provider;
           delete req.body.models;
@@ -117,7 +183,7 @@ const proxy = createProxyMiddleware({
 
           console.log('🧠 NVIDIA mode: thinking disabled, reasoning_effort=low');
         } else {
-          // ---- OpenRouter (GLM 5.3) – lowest reasoning + model fallback ----
+          // OpenRouter (GLM 5.3) – lowest reasoning + model fallback
           req.body.reasoning = { effort: 'low' };
           req.body.reasoning_effort = 'low';
 
@@ -126,7 +192,6 @@ const proxy = createProxyMiddleware({
             sort: 'throughput'
           };
 
-          // Model fallback chain to survive single-provider 429s
           if (req.body.model && req.body.model.includes('glm')) {
             req.body.models = [
               req.body.model,
@@ -134,7 +199,6 @@ const proxy = createProxyMiddleware({
             ];
           }
 
-          // Remove NVIDIA-specific fields
           delete req.body.chat_template_kwargs;
           delete req.body.thinking;
           delete req.body.enable_thinking;
@@ -143,24 +207,57 @@ const proxy = createProxyMiddleware({
         }
 
         const bodyData = JSON.stringify(req.body);
+        req._bodyData = bodyData;
         console.log(`Request body size: ${bodyData.length} bytes`);
         proxyReq.setHeader('Content-Length', Buffer.byteLength(bodyData));
         proxyReq.write(bodyData);
         proxyReq.end();
+
+        // Compute full URL for retries
+        let path = req.url;
+        if (provider === 'openrouter') {
+          if (!path.startsWith('/api/v1/')) {
+            path = path.startsWith('/v1/') ? '/api' + path : '/api/v1/chat/completions';
+          }
+          req._fullUrl = `https://openrouter.ai${path}`;
+        } else {
+          if (path.startsWith('/api/v1/')) path = path.replace('/api/v1/', '/v1/');
+          if (!path.startsWith('/v1/')) path = '/v1/chat/completions';
+          req._fullUrl = `https://integrate.api.nvidia.com${path}`;
+        }
       }
     },
 
     proxyRes: (proxyRes, req, res) => {
       console.log(`← Response status: ${proxyRes.statusCode}`);
 
-      proxyRes.headers['access-control-allow-origin'] = '*';
-      proxyRes.headers['access-control-allow-headers'] = 'Authorization, Content-Type';
+      // If retryable error and we have saved body/url, discard and retry
+      if (RETRYABLE_STATUS.has(proxyRes.statusCode) && req._fullUrl && req._bodyData && !res.headersSent) {
+        console.log(`⚠️ Retryable status ${proxyRes.statusCode} – discarding initial response and retrying`);
+        proxyRes.resume();
+        setTimeout(() => forwardWithRetry(req, res, 1), 1000);
+        return;
+      }
+
+      // Normal response (success or non-retryable error)
+      const headers = { ...proxyRes.headers };
+      headers['access-control-allow-origin'] = '*';
+      headers['access-control-allow-headers'] = 'Authorization, Content-Type';
+      res.writeHead(proxyRes.statusCode, headers);
 
       if (proxyRes.statusCode >= 400) {
-        let body = '';
-        proxyRes.on('data', (chunk) => { body += chunk.toString(); });
-        proxyRes.on('end', () => console.error('Upstream error body:', body));
+        let errBody = '';
+        proxyRes.on('data', chunk => {
+          if (errBody.length < 2000) errBody += chunk.toString();
+        });
+        proxyRes.on('end', () => console.error('Upstream error body:', errBody));
       }
+
+      proxyRes.pipe(res);
+      proxyRes.on('error', (err) => {
+        console.error('Stream error:', err.message);
+        if (!res.writableEnded) res.end();
+      });
     },
 
     error: (err, req, res) => {
@@ -170,12 +267,12 @@ const proxy = createProxyMiddleware({
         res.writeHead(status, { 'Content-Type': 'text/plain' });
         res.end('Proxy error: ' + (err.code || err.message));
       }
-    },
-  },
+    }
+  }
 });
 
 app.get('/', (req, res) =>
-  res.send('Proxy OK – multi-provider (NVIDIA NIM + OpenRouter)')
+  res.send('Proxy OK – multi-provider (NVIDIA NIM + OpenRouter) with retries')
 );
 app.use('/', proxy);
 
